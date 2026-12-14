@@ -1,6 +1,7 @@
-"""MCP stdio server: 41 tools. 37 drive Ableton Live through the AbletonMCP Remote Script; 2 write and read
-Vital synth presets as files (vital.py), 1 lists a folder of the user's samples (samples.py) and 1 estimates a
-sample's tempo and key (hearing.py, optional librosa extra); those 4 work without Live.
+"""MCP stdio server: 43 tools. 37 drive Ableton Live through the AbletonMCP Remote Script; 1 writes a .mid file
+(midifile.py), 2 write and read Vital synth presets as files (vital.py), 1 lists a folder of the user's samples
+(samples.py), 1 estimates a sample's tempo and key (hearing.py, optional librosa extra) and 1 makes a WAV from a
+text prompt with the user's local ACE-Step server (acestep.py); those 6 work without Live.
 
 Every tool returns a CallToolResult. Bridge failures (LiveUnavailable, LiveTimeout, LiveError)
 become isError results with the message, so the agent can read the advice and recover.
@@ -17,7 +18,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from . import hearing, lessons, midifile, samples, theory, vital
+from . import acestep, hearing, lessons, midifile, samples, theory, vital
 from .live_client import INSTALL_HINT, PROTOCOL_VERSION, LiveClient, LiveError, LiveTimeout, LiveUnavailable
 
 LITE_TRACK_LIMIT = 8
@@ -873,6 +874,33 @@ def vital_read_preset(name_or_path: str) -> CallToolResult:
         return _error(str(e))
     except OSError as e:
         return _error(f"Could not read the preset: {e}")
+
+
+@mcp.tool(annotations=WRITES)
+def generate_audio(
+    name: str,
+    prompt: str,
+    seconds: float = 30.0,
+    bpm: int | None = None,
+    key: str | None = None,
+    lyrics: str | None = None,
+    seed: int | None = None,
+) -> CallToolResult:
+    """Make new audio (a loop, a backing track, a song) from a text prompt with the user's local ACE-Step 1.5 server,
+    saved as a WAV in ~/Music/ableton-mcp/audio/ (works without Live). Put it in Live with create_audio_clip(file_path=path).
+    Use it for a sound that is not in Live's library or the user's samples.
+    - prompt: style and sound, e.g. "dark techno loop, rolling bass, 909 hats". seconds: 10..600.
+    - For a loop of N bars of 4/4 at B BPM: seconds = N * 240 / B. Below 10 s, ask for more bars and trim with set_clip.
+    - Pass the Set's tempo (from get_set_overview) as bpm and the Set's key as key (e.g. "A minor"), so the audio fits.
+    - lyrics: None makes an instrumental. seed: None is random; the result reports the seed used, pass it again to repeat a result.
+    - A generation takes from a few seconds to a few minutes: tell the user before you call.
+    The result's seconds, bpm and key are what ACE-Step made. name: letters, digits, space, '_' or '-'; never overwrites."""
+    try:
+        return _ok(acestep.generate(name, prompt, seconds, bpm, key, lyrics, seed, directory=acestep.AUDIO_DIR))
+    except (ValueError, acestep.AceStepError) as e:
+        return _error(str(e))
+    except OSError as e:
+        return _error(f"Could not write the audio file: {e}")
 
 
 

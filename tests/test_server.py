@@ -6,7 +6,7 @@ import sys
 import pytest
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 
-from ableton_mcp import lessons, midifile, server, theory, vital
+from ableton_mcp import acestep, lessons, midifile, server, theory, vital
 from ableton_mcp.live_client import CONTROL_SURFACE_HINT, LiveError, LiveUnavailable
 from AbletonMCP import ops
 
@@ -53,6 +53,7 @@ TOOL_NAMES = [
     "write_midi_file",
     "vital_create_preset",
     "vital_read_preset",
+    "generate_audio",
 ]
 READ_ONLY_TOOLS = {
     "live_status", "get_set_overview", "read_notes", "read_clip", "browse_library", "read_device", "vital_read_preset",
@@ -280,6 +281,17 @@ def test_write_midi_file_os_error_is_error(monkeypatch, tmp_path):
 
     assert result.is_error is True
     assert "Could not write the MIDI file" in result.content[0].text
+
+
+def test_generate_audio_server_down_is_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(acestep, "AUDIO_DIR", tmp_path)
+    monkeypatch.setenv("ABLETON_MCP_ACESTEP_URL", "http://127.0.0.1:9")  # discard port: nothing listens
+
+    result = call_tool("generate_audio", {"name": "loop", "prompt": "house loop"})
+
+    assert result.is_error is True
+    assert "ACE-Step is not running" in result.content[0].text
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_protocol_version_is_9():

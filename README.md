@@ -1,6 +1,6 @@
 # ableton-mcp
 
-MCP server that lets an MCP client (Claude Code) drive Ableton Live 12.1+ (Lite included) through a stdlib-only Remote Script. It also builds and reads presets for the free [Vital](https://vital.audio/) synth, and has an offline `.mid` writer. Both work with Live closed.
+MCP server that lets an MCP client (Claude Code) drive Ableton Live 12.1+ (Lite included) through a stdlib-only Remote Script. It also builds and reads presets for the free [Vital](https://vital.audio/) synth, and has an offline `.mid` writer. Both work with Live closed. With a local [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) server it can also make new audio from a text prompt (see [Generating audio with ACE-Step](#generating-audio-with-ace-step)).
 
 Tested on Live 12.1.10 Lite (embedded Python 3.11.6) and Vital 1.5.5, macOS. Builds in Session View; `arrange_scenes` lays scenes out on the Arrangement and `play_arrangement` plays it.
 
@@ -9,6 +9,7 @@ Tested on Live 12.1.10 Lite (embedded Python 3.11.6) and Vital 1.5.5, macOS. Bui
 - `remote_script/AbletonMCP/`: Live loads this as a Control Surface. It listens on `127.0.0.1` on a random port. It writes `{port, token}` to `~/.ableton-mcp/connection.json` (mode 0600) and removes the file when Live quits. On each Live timer tick (~100 ms) it handles up to 64 pending JSON-lines requests on Live's main thread. Each change is one undo step. A request that arrives after its deadline is refused, so a timed-out write never lands late.
 - `src/ableton_mcp/`: the MCP server (stdio). It reads `connection.json` on every call and never retries a request.
 - `src/ableton_mcp/vital.py`: Vital has no remote control, so the Vital tools write `.vital` preset files (plain JSON) to `~/Music/Vital/User/Presets/`, where Vital's browser finds them. If the Vital app is closed, the tool starts it with the new preset. Inside Live, load Vital on a track and pick the preset in its browser. Format notes: `docs/vital-mcp-research.md`.
+- `src/ableton_mcp/acestep.py`: a stdlib HTTP client for a local ACE-Step 1.5 server. `generate_audio` sends a prompt, polls until the audio is done and downloads it as a WAV (via a `.part` file) to `~/Music/ableton-mcp/audio/`. See [Generating audio with ACE-Step](#generating-audio-with-ace-step).
 
 ## Install
 
@@ -36,6 +37,8 @@ Optional: `analyze_sample` (tempo and key from a sample's audio) needs the `hear
 uv sync --extra hearing
 ```
 
+Optional: `generate_audio` needs a local ACE-Step 1.5 server that you install and start yourself. See [Generating audio with ACE-Step](#generating-audio-with-ace-step).
+
 Check the whole setup:
 
 ```sh
@@ -53,7 +56,7 @@ uv run ableton-mcp call browse '{"root":"drums","path":[]}'
 
 ## Tools
 
-`uv run ableton-mcp` runs the stdio server with 41 tools, in this order:
+`uv run ableton-mcp` runs the stdio server with 43 tools, in this order:
 
 | Tool | What it does | Read-only |
 |------|--------------|-----------|
@@ -99,10 +102,107 @@ uv run ableton-mcp call browse '{"root":"drums","path":[]}'
 | `write_midi_file` | Write a `.mid` to `~/Music/ableton-mcp/midi/` without Live | no |
 | `vital_create_preset` | Build a Vital synth preset (controls, modulation routes, saw/square/triangle/sine waves, a silent or white-noise sample) in `~/Music/Vital/User/Presets/` without Live; opens the Vital app with it if the app is closed | no |
 | `vital_read_preset` | Controls, routes, wavetable names and sample name of a `.vital` preset, by name or path | yes |
+| `generate_audio` | Make a WAV (loop, backing track or song) from a text prompt with your local ACE-Step 1.5 server, in `~/Music/ableton-mcp/audio/`; takes `seconds` (10-600), `bpm`, `key`, `lyrics` (none = instrumental) and `seed`, and returns the `path` for `create_audio_clip` with the `seconds`, `bpm`, `key` and `seed` ACE-Step used; works without Live | no |
 
 If Live or the Remote Script is not reachable, or the script reports an error, the tool returns an `isError` result with the reason.
 
 Tools that delete tracks or clips (`arrange_scenes` with `replace=true` deletes the Arrangement's clips), replace a clip's notes or an envelope (`set_clip_envelope`), or write a generated clip (`create_drum_pattern`, `create_bassline`, `create_chord_progression` replace any clip in the target slot) carry `destructive_hint: true`, so the client can ask before it runs them. Every other write tool carries `destructive_hint: false`.
+
+## Generating audio with ACE-Step
+
+**What it is.** [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) is an open-source music model that runs on your own computer. It turns a text description (and optional lyrics) into audio: a loop, a backing track or a full song with vocals. It is a separate project with its own install. ableton-mcp does not install, start or stop it. ableton-mcp only talks to its local REST API.
+
+**What it is for.** Use it when Live's library and your own samples do not have the sound you need, for example a chord loop in your Set's key and tempo, a texture, or a song sketch with a sung melody. The new audio becomes a normal WAV file that you can trim, loop, pitch and warp like any sample.
+
+**How it fits in.** `generate_audio` sends the prompt to ACE-Step (`POST /release_task`), polls it every 2 s until the audio is done (`POST /query_result`), and downloads the WAV to `~/Music/ableton-mcp/audio/<name>.wav`. The agent then puts that file on an audio track with `create_audio_clip(file_path=...)`. `generate_audio` itself works with Live closed.
+
+### Set up ACE-Step
+
+1. Install and start the server in its own folder. Follow the [ACE-Step 1.5 README](https://github.com/ace-step/ACE-Step-1.5) for your hardware. The basic commands are:
+
+   ```sh
+   git clone https://github.com/ace-step/ACE-Step-1.5 && cd ACE-Step-1.5
+   uv sync
+   uv run acestep-api    # leave this terminal open
+   ```
+
+   The first start downloads the model weights, which takes a while. Later starts are fast.
+2. Check that the server answers. Any JSON reply is good. "Connection refused" means it is not up yet.
+
+   ```sh
+   curl http://localhost:8001/health
+   ```
+3. In Claude Code, run `/mcp` and reconnect `ableton` if it was already running.
+
+Each time you want to generate audio, start the server again with `uv run acestep-api` in the ACE-Step folder.
+
+**Settings.** ableton-mcp reads two environment variables on each call. You need neither for the default local setup.
+
+- `ABLETON_MCP_ACESTEP_URL`: the server's base URL. Default `http://localhost:8001`. Only `http` and `https` are accepted.
+- `ACESTEP_API_KEY`: only if you set a key on the ACE-Step server. ableton-mcp sends it as `Authorization: Bearer <key>`.
+
+To set them, add `-e` options when you register the server:
+
+```sh
+claude mcp add ableton -e ABLETON_MCP_ACESTEP_URL=http://192.168.1.20:8001 -- uv --directory /path/to/ableton-mcp run ableton-mcp
+```
+
+### Use it
+
+Ask Claude Code in plain words, for example:
+
+- "Make an 8-bar instrumental deep house loop in A minor at the Set's tempo and put it on a new audio track."
+- "Generate a 30-second rock backing track with distorted guitars, no vocals."
+- "Make a short pop chorus with a female vocal singing these lyrics: ..."
+
+The agent says that generation takes a while, calls `generate_audio`, then `create_audio_track` and `create_audio_clip`. You can also call it without Claude Code:
+
+```sh
+uv run python -c "from ableton_mcp import acestep; print(acestep.generate('house loop', 'deep house loop, warm chords, 909 hats', 15.48, 124, 'A minor'))"
+```
+
+Arguments:
+
+| Argument | Meaning |
+|---|---|
+| `name` | File name: letters, digits, space, `_` or `-`. An existing file is never overwritten, so pick a new name each time. |
+| `prompt` | Style and sound, e.g. "dark techno loop, rolling bass, 909 hats". Name genre, instruments and mood. |
+| `seconds` | Length, 10 to 600. Default 30. |
+| `bpm` | Tempo, 30 to 300. Pass the Set's tempo so the audio fits. Leave it out to let the model choose. |
+| `key` | For example "A minor" or "C major". Pass the Set's key. Leave it out to let the model choose. |
+| `lyrics` | Leave it out for an instrumental (sends `[Instrumental]`). For vocals, give lyrics with section tags such as `[verse]` and `[chorus]`, and name the voice in the prompt. |
+| `seed` | Leave it out for a random result. The result reports the seed used. Pass it again with the same arguments to get the same result. |
+
+The result has `path` (for `create_audio_clip`) and the `seconds`, `bpm`, `key` and `seed` that ACE-Step reports it used.
+
+**Loops that fit the Set.** A loop is clean only when it is a whole number of bars (1 bar = 4 beats in 4/4). Length in seconds = bars × 240 / BPM. The minimum is 10 s, so ask for enough bars:
+
+| BPM | 8 bars | 16 bars |
+|---|---|---|
+| 120 | 16.0 s | 32.0 s |
+| 124 | 15.48 s | 30.97 s |
+| 128 | 15.0 s | 30.0 s |
+| 140 | 13.71 s | 27.43 s |
+| 174 | 11.03 s | 22.07 s |
+
+In Live, check the clip in Clip View: **Warp** on, **Seg. BPM** at your tempo (124.03 for a 15.48 s file at 124 BPM is fine; warping removes the difference) and the loop length in bars. If a hit is late or early, move the start marker with `set_clip`.
+
+**Speed.** A short loop takes seconds to a minute. A long song can take several minutes. `generate_audio` waits up to 10 minutes. After that it stops waiting and saves no file, but ACE-Step keeps working on the task.
+
+### Troubleshooting
+
+| Message or symptom | Fix |
+|---|---|
+| "ACE-Step is not running at ..." | Start `uv run acestep-api` in the ACE-Step folder, wait for the model to load, and check with `curl .../health`. |
+| "ACE-Step needs an API key: set ACESTEP_API_KEY." | The server has a key. Add `-e ACESTEP_API_KEY=...` to `claude mcp add`. |
+| "ACE-Step is busy; try again in a minute." | ACE-Step's queue is full. Wait, then try again. |
+| "... already exists; pick another name" | Use a new `name`. Files are never overwritten. |
+| "ACE-Step did not finish task ..." | The audio took more than 10 minutes. Ask for fewer `seconds`. |
+| Vocals in an "instrumental" | Leave vocal words ("singer", "vocal", "rap") out of the prompt and leave `lyrics` out. |
+
+**Licence.** The ACE-Step code is MIT. Read the model card on Hugging Face before you use the output commercially.
+
+Tested 2026-12-14 with ACE-Step 1.5 on an Apple Silicon Mac (M4 Pro) and Live Lite: an 8-bar 124 BPM loop played in time and looped cleanly, the default gave no vocals, and given lyrics were sung.
 
 ## Lessons and resources
 
@@ -174,6 +274,7 @@ The `ableton:` prefix is the name the server was registered under (`claude mcp a
 - Live has no API to reverse an audio clip: load the sample into a Simpler and use `set_simpler(reverse=true)`. "Slice to Drum Rack" has no API either: `set_simpler` slices inside one Simpler instead.
 - Turning `warping` off converts an audio clip's markers from beats to seconds (4 beats became 2 s at 120 BPM on 12.4.16), so `set_clip` takes `warping` in its own call; `read_clip` it before setting markers.
 - `set_clip` `gain` is Live's raw 0..1; Live's dB curve is undocumented, so the result shows Live's own `gain_display` text instead of converting.
+- `generate_audio` needs the ACE-Step server running and waits for it (up to 10 minutes) while it makes the audio. It never overwrites a file: pick a new `name`. `lyrics` left out sends `[Instrumental]`. The ACE-Step API documents no instrumental flag; checked 2026-12-14 on ACE-Step 1.5, a deep house loop came out with no vocals. A prompt that asks for a singer can still add vocals.
 - If Live shows a modal dialog, calls time out. A timed-out change may still have run: check `get_set_overview` before retrying.
 
 ## Manual smoke checklist (real Live)
@@ -225,6 +326,7 @@ The `ableton:` prefix is the name the server was registered under (`claude mcp a
 43. Live 12.4 Lite: `live_status` shows `features.clip_envelopes: true`. On a 16-beat Session clip, `set_clip_envelope(track=0, slot=0, parameter="volume", points=[{"time":0,"value":-24},{"time":16,"value":0}])` returns `steps: 64`; the clip's Envelopes box shows a stepped volume rise over 4 bars, and it is audible when the clip plays. One `undo_last` removes it.
 44. Live 12.4 Lite: on a track with an Auto Filter after its instrument and a 16-beat Build clip in slot 0, `read_device` on the Auto Filter shows the cutoff name and range (`Frequency`). `set_clip_envelope(track=0, slot=0, device_path=[1], parameter="Frequency", points=[{"time":0,"value":<near min>},{"time":16,"value":<max>}])` returns `steps: 64`; the clip's Envelopes box shows the Auto Filter cutoff rising, and the sweep is audible when the clip plays. A misspelled name returns a "did you mean" error. One `undo_last` removes it.
 45. Live 12.4 Lite: `/ableton:make-track-from-samples` on your own sample folder gives a 2-4 minute Arrangement with named sections that plays from start to end, then reminds you once of Cmd+S and File > Export Audio/Video.
+46. With ACE-Step running and the Set at 124 BPM, `generate_audio(name="house loop", prompt="deep house loop, warm chords, 909 hats", seconds=15.5, bpm=124, key="A minor")` returns a path. `create_audio_clip(file_path=...)` on an audio track plays it in time with the drums, and it has no vocals. With ACE-Step stopped, the same call returns the "not running" error.
 
 ## Development
 
